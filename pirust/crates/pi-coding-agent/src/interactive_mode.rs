@@ -12,22 +12,26 @@
 //!    reads crossterm events, calls `harness.prompt`, subscribes to harness events
 //!    and drives the pure state. NOT unit-tested (requires a live TTY).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use pi_agent::{AgentEvent, AgentHarness, MemorySessionStorage};
 use pi_tui::Component;
 
 // ── pi dark-theme palette (truecolor) ─────────────────────────────────────────
-// Mirrors packages/coding-agent/src/modes/interactive/theme/dark.json so the Rust
-// TUI matches the real (npm) pi as closely as possible.
-const C_TEXT: (u8, u8, u8) = (212, 212, 212); // text     #d4d4d4
-const C_DIM: (u8, u8, u8) = (102, 102, 102); // dim       #666666
-const C_MUTED: (u8, u8, u8) = (128, 128, 128); // muted    #808080
-const C_BORDER: (u8, u8, u8) = (95, 135, 255); // border   #5f87ff (blue)
-const C_ACCENT: (u8, u8, u8) = (138, 190, 183); // accent   #8abeb7
-const C_ERROR: (u8, u8, u8) = (204, 102, 102); // error    #cc6666
-const C_GREEN: (u8, u8, u8) = (181, 189, 104); // success  #b5bd68
-const C_USER_BG: (u8, u8, u8) = (52, 53, 65); // userMsgBg #343541
+const C_TEXT: (u8, u8, u8) = (212, 212, 212);
+const C_DIM: (u8, u8, u8) = (102, 102, 102);
+const C_MUTED: (u8, u8, u8) = (128, 128, 128);
+const C_BORDER: (u8, u8, u8) = (95, 135, 255);
+const C_ACCENT: (u8, u8, u8) = (138, 190, 183);
+const C_ERROR: (u8, u8, u8) = (204, 102, 102);
+const C_GREEN: (u8, u8, u8) = (181, 189, 104);
+const C_USER_BG: (u8, u8, u8) = (52, 53, 65);
+
+/// Max lines of tool output shown inline before truncating.
+const MAX_TOOL_OUTPUT_LINES: usize = 20;
+
+const PI_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Wrap a string in a truecolor foreground + reset.
 fn fg((r, g, b): (u8, u8, u8), s: &str) -> String {
@@ -76,8 +80,7 @@ fn wrap_plain(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-/// Render a user message as a full-width background-colored box (pi's UserMessage:
-/// `userMsgBg` background, `text` foreground, 1 col side padding), no label.
+/// Render a user message as a full-width background-colored box.
 fn user_box(text: &str, width: u16) -> Vec<String> {
     let w = width.max(4) as usize;
     let inner = w.saturating_sub(2);
@@ -111,20 +114,85 @@ fn footer_cwd() -> String {
     }
 }
 
+/// Detect the current git branch for `cwd`. Returns `None` if not in a repo.
+fn git_branch_for(cwd: &str) -> Option<String> {
+    let raw_cwd = cwd.replace('~', &{
+        std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .unwrap_or_default()
+    });
+    std::process::Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(&raw_cwd)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "HEAD")
+}
+
+/// Extract the first string value from a JSON args object as a display hint.
+/// For `{"path": "/foo/bar"}` returns `"/foo/bar"`.
+fn format_tool_display_arg(args: &serde_json::Value) -> String {
+    if let Some(obj) = args.as_object() {
+        for (_k, v) in obj {
+            if let Some(s) = v.as_str() {
+                return s.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+/// Extract text output from a tool result, capped at `MAX_TOOL_OUTPUT_LINES`.
+/// Returns `(shown_text, extra_line_count)`.
+fn extract_tool_output(result: &pi_agent::AgentToolResult) -> (String, usize) {
+    let text: String = result
+        .content
+        .iter()
+        .filter_map(|c| match c {
+            pi_ai::Content::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let all_lines: Vec<&str> = text.lines().collect();
+    if all_lines.len() <= MAX_TOOL_OUTPUT_LINES {
+        (text, 0)
+    } else {
+        let shown = all_lines[..MAX_TOOL_OUTPUT_LINES].join("\n");
+        let extra = all_lines.len() - MAX_TOOL_OUTPUT_LINES;
+        (shown, extra)
+    }
+}
+
 // ── Transcript model ─────────────────────────────────────────────────────────
 
 /// One item in the visible scrollback.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TranscriptEntry {
+    /// Startup keybindings banner (shown once on launch).
+    Banner,
     /// A message the user typed.
     UserMessage(String),
     /// Assistant streaming text (accumulated so far).
     AssistantText(String),
-    /// Tool call started.
-    ToolStart { name: String },
-    /// Tool call finished.
-    ToolEnd { name: String, is_error: bool },
-    /// A failed or aborted turn, surfaced so the user sees why nothing came back.
+    /// Tool call currently in flight (replaced by `ToolCallDone` on completion).
+    ToolCallRunning {
+        name: String,
+        display_arg: String,
+    },
+    /// Completed tool call with its output.
+    ToolCallDone {
+        name: String,
+        display_arg: String,
+        output: String,
+        extra_lines: usize,
+        is_error: bool,
+    },
+    /// A failed or aborted turn.
     Error(String),
     /// Separator between turns.
     Separator,
@@ -132,15 +200,19 @@ pub enum TranscriptEntry {
 
 /// Pure state of the transcript panel, updated by `apply_event`.
 pub struct TranscriptState {
-    // TODO(scrollback cap): `entries` grows unbounded across a session; cap it
-    // (or virtualize the scrollback) before this is a real long-running CLI.
     pub entries: Vec<TranscriptEntry>,
     /// Model ID shown in the footer.
     pub model_id: String,
-    /// Working directory shown (dim) on the footer's first line.
+    /// Provider name shown in the footer (e.g. "anthropic", "openai").
+    pub provider: String,
+    /// Thinking level label shown in the footer (e.g. "off", "medium").
+    pub thinking_level: String,
+    /// Working directory shown in the footer.
     pub cwd: String,
     /// Whether the harness is currently running.
     pub running: bool,
+    /// In-flight tool calls: tool_call_id → (entry_index, display_arg).
+    pending_tools: HashMap<String, (usize, String)>,
 }
 
 impl TranscriptState {
@@ -148,9 +220,17 @@ impl TranscriptState {
         Self {
             entries: Vec::new(),
             model_id: model_id.into(),
+            provider: String::new(),
+            thinking_level: "off".to_string(),
             cwd: String::new(),
             running: false,
+            pending_tools: HashMap::new(),
         }
+    }
+
+    /// Prepend the startup banner. Called by `run_interactive_mode` after init.
+    pub fn add_banner(&mut self) {
+        self.entries.insert(0, TranscriptEntry::Banner);
     }
 
     /// Push a user turn into the transcript (before prompt is sent).
@@ -168,8 +248,8 @@ impl TranscriptState {
             } => {
                 use pi_ai::AssistantMessageEvent;
                 if let AssistantMessageEvent::TextDelta { delta, .. } = msg_event {
-                    // Accumulate into the last AssistantText entry, or push a new one.
-                    if let Some(TranscriptEntry::AssistantText(ref mut s)) = self.entries.last_mut()
+                    if let Some(TranscriptEntry::AssistantText(ref mut s)) =
+                        self.entries.last_mut()
                     {
                         s.push_str(delta);
                     } else {
@@ -178,25 +258,50 @@ impl TranscriptState {
                     }
                 }
             }
-            AgentEvent::ToolExecutionStart { tool_name, .. } => {
-                self.entries.push(TranscriptEntry::ToolStart {
-                    name: tool_name.clone(),
-                });
-            }
-            AgentEvent::ToolExecutionEnd {
+
+            AgentEvent::ToolExecutionStart {
+                tool_call_id,
                 tool_name,
-                is_error,
-                ..
+                args,
             } => {
-                self.entries.push(TranscriptEntry::ToolEnd {
+                let display_arg = format_tool_display_arg(args);
+                let idx = self.entries.len();
+                self.entries.push(TranscriptEntry::ToolCallRunning {
                     name: tool_name.clone(),
-                    is_error: *is_error,
+                    display_arg: display_arg.clone(),
                 });
+                self.pending_tools
+                    .insert(tool_call_id.clone(), (idx, display_arg));
             }
+
+            AgentEvent::ToolExecutionEnd {
+                tool_call_id,
+                tool_name,
+                result,
+                is_error,
+            } => {
+                let (output, extra_lines) = extract_tool_output(result);
+                if let Some((idx, display_arg)) = self.pending_tools.remove(tool_call_id) {
+                    self.entries[idx] = TranscriptEntry::ToolCallDone {
+                        name: tool_name.clone(),
+                        display_arg,
+                        output,
+                        extra_lines,
+                        is_error: *is_error,
+                    };
+                } else {
+                    // No matching start (shouldn't happen) — just append.
+                    self.entries.push(TranscriptEntry::ToolCallDone {
+                        name: tool_name.clone(),
+                        display_arg: String::new(),
+                        output,
+                        extra_lines,
+                        is_error: *is_error,
+                    });
+                }
+            }
+
             AgentEvent::TurnEnd { message, .. } => {
-                // Surface a failed/aborted assistant turn. The streaming path only
-                // handles TextDelta, so an auth/network/provider error would
-                // otherwise leave the transcript silently empty.
                 if let pi_agent::AgentMessage::Assistant(am) = message {
                     if matches!(
                         am.stop_reason,
@@ -221,12 +326,10 @@ impl TranscriptState {
                 }
                 self.entries.push(TranscriptEntry::Separator);
             }
+
             AgentEvent::MessageEnd {
                 message: pi_agent::AgentMessage::Assistant(am),
             } => {
-                // Authoritative finalize of the assistant text. Streaming TextDelta
-                // gives a live feel, but we always reconcile against the final
-                // message so the reply shows even if streamed deltas didn't render.
                 let text: String = am
                     .content
                     .iter()
@@ -243,9 +346,11 @@ impl TranscriptState {
                     }
                 }
             }
+
             AgentEvent::AgentEnd { .. } => {
                 self.running = false;
             }
+
             _ => {}
         }
     }
@@ -257,51 +362,92 @@ impl TranscriptState {
         let mut lines = Vec::new();
         for entry in &self.entries {
             match entry {
+                TranscriptEntry::Banner => {
+                    lines.push(fg(C_MUTED, &format!("pi v{PI_VERSION}")));
+                    lines.push(fg(C_DIM, "escape     to interrupt"));
+                    lines.push(fg(C_DIM, "ctrl+c     to clear  (twice to exit)"));
+                    lines.push(fg(C_DIM, "ctrl+d     to exit (empty line)"));
+                    lines.push(fg(C_DIM, "enter      to send"));
+                    lines.push(fg(C_DIM, "/quit      to exit"));
+                    lines.push(String::new());
+                }
+
                 TranscriptEntry::UserMessage(text) => {
-                    // pi: a background-highlighted box, no label.
                     lines.extend(user_box(text, width));
                 }
+
                 TranscriptEntry::AssistantText(text) => {
-                    // pi: plain markdown, leading blank, 1-col left pad, no label.
                     lines.push(String::new());
                     let md = Markdown::new(text.as_str());
                     for line in md.render(width.saturating_sub(1)) {
                         lines.push(format!(" {}", line));
                     }
                 }
-                TranscriptEntry::ToolStart { name } => {
-                    lines.push(format!(" {}", fg(C_MUTED, &format!("⏵ {name}…"))));
-                }
-                TranscriptEntry::ToolEnd { name, is_error } => {
-                    if *is_error {
-                        lines.push(format!(" {}", fg(C_ERROR, &format!("✗ {name} failed"))));
+
+                TranscriptEntry::ToolCallRunning { name, display_arg } => {
+                    let cmd = if display_arg.is_empty() {
+                        name.clone()
                     } else {
-                        lines.push(format!(" {}", fg(C_GREEN, &format!("✓ {name}"))));
+                        format!("{name} {display_arg}")
+                    };
+                    lines.push(String::new());
+                    lines.push(format!(" {}", fg(C_MUTED, &cmd)));
+                }
+
+                TranscriptEntry::ToolCallDone {
+                    name,
+                    display_arg,
+                    output,
+                    extra_lines,
+                    is_error,
+                } => {
+                    let cmd = if display_arg.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{name} {display_arg}")
+                    };
+                    let cmd_color = if *is_error { C_ERROR } else { C_MUTED };
+                    lines.push(String::new());
+                    lines.push(format!(" {}", fg(cmd_color, &cmd)));
+                    if !output.is_empty() {
+                        lines.push(String::new());
+                        for line in output.lines() {
+                            lines.push(format!(" {}", fg(C_DIM, line)));
+                        }
+                        if *extra_lines > 0 {
+                            lines.push(format!(
+                                " {}",
+                                fg(C_MUTED, &format!("... ({extra_lines} more lines)"))
+                            ));
+                        }
                     }
                 }
+
                 TranscriptEntry::Error(text) => {
                     lines.push(String::new());
                     lines.push(format!(" {}", fg(C_ERROR, &format!("✗ {text}"))));
                 }
+
                 TranscriptEntry::Separator => {
-                    // pi separates turns with whitespace, not rules.
                     lines.push(String::new());
                 }
             }
         }
-        // While a turn is in flight and the assistant hasn't started replying yet,
-        // show a working indicator so the user isn't staring at a blank screen.
-        if self.running && !matches!(self.entries.last(), Some(TranscriptEntry::AssistantText(_))) {
+
+        // While a turn is in flight and no assistant reply yet, show "Thinking..."
+        if self.running
+            && !matches!(self.entries.last(), Some(TranscriptEntry::AssistantText(_)))
+        {
             lines.push(String::new());
-            lines.push(format!(" {}", fg(C_ACCENT, "⠿ working…")));
+            lines.push(format!(" {}", fg(C_MUTED, "Thinking...")));
         }
+
         lines
     }
 }
 
 // ── Component wrappers ────────────────────────────────────────────────────────
 
-/// A `pi_tui::Component` that renders a `TranscriptState`.
 pub struct TranscriptView {
     state: Arc<std::sync::Mutex<TranscriptState>>,
 }
@@ -321,7 +467,6 @@ impl Component for TranscriptView {
     fn invalidate(&mut self) {}
 }
 
-/// A `pi_tui::Component` that renders the footer status line.
 pub struct FooterView {
     state: Arc<std::sync::Mutex<TranscriptState>>,
 }
@@ -334,35 +479,42 @@ impl FooterView {
 
 impl Component for FooterView {
     fn render(&self, width: u16) -> Vec<String> {
-        // pi: a dim two-line footer — path on top, status-left / model-right below,
-        // plus a dim key-hint line.
         let st = self.state.lock().unwrap();
         let w = width.max(1) as usize;
+
+        // Line 1: cwd (branch)
         let cwd = if st.cwd.is_empty() {
             "~".to_string()
         } else {
             st.cwd.clone()
         };
-        let line1 = fg(C_DIM, &truncate_plain(&cwd, w));
+        let branch = git_branch_for(&cwd);
+        let cwd_display = match branch {
+            Some(b) => format!("{cwd} ({b})"),
+            None => cwd,
+        };
+        let line1 = fg(C_DIM, &truncate_plain(&cwd_display, w));
+
+        // Line 2: status (left)  |  (provider) model • thinking (right)
         let status = if st.running { "working…" } else { "ready" };
-        let model = st.model_id.as_str();
-        let used = status.chars().count() + model.chars().count();
+        let right = if st.provider.is_empty() {
+            format!("{} • {}", st.model_id, st.thinking_level)
+        } else {
+            format!("({}) {} • {}", st.provider, st.model_id, st.thinking_level)
+        };
+        let used = status.chars().count() + right.chars().count();
         let pad = w.saturating_sub(used).max(1);
         let line2 = fg(
             C_DIM,
-            &truncate_plain(&format!("{status}{}{model}", " ".repeat(pad)), w),
+            &truncate_plain(&format!("{status}{}{right}", " ".repeat(pad)), w),
         );
-        let line3 = fg(C_DIM, "enter send · ctrl+c quit · /quit exit");
-        vec![line1, line2, line3]
+
+        vec![line1, line2]
     }
 
     fn invalidate(&mut self) {}
 }
 
-/// A `pi_tui::Component` that renders the shared input `Editor` (so the input box
-/// is actually visible — the editor is mutated under the same `Arc<Mutex<_>>` by
-/// the event loop). Renders an accent `❯` caret below a full-width border; the
-/// editor draws its own cursor.
 pub struct EditorView {
     editor: Arc<std::sync::Mutex<pi_tui::components::editor::Editor>>,
 }
@@ -377,7 +529,6 @@ impl Component for EditorView {
     fn render(&self, width: u16) -> Vec<String> {
         let ed = self.editor.lock().unwrap();
         let inner = ed.render(width.saturating_sub(2));
-        // pi: the input sits below a full-width border, with an accent prompt caret.
         let mut out = vec![
             String::new(),
             fg(C_BORDER, &"─".repeat(width.max(1) as usize)),
@@ -395,23 +546,8 @@ impl Component for EditorView {
     fn invalidate(&mut self) {}
 }
 
-// ── Crossterm pump (thin, untested) ──────────────────────────────────────────
+// ── Crossterm pump ────────────────────────────────────────────────────────────
 
-/// Run interactive mode. This function owns the real terminal and the crossterm
-/// event loop. It is intentionally kept minimal — no business logic lives here.
-///
-/// # Soundness
-///
-/// The in-flight `harness.prompt(...)` future is held in `pending` and driven on
-/// THIS task via `tokio::select!` — it borrows `&harness` and never escapes the
-/// stack frame, so no `'static`/`Send` lifetime laundering (and no `unsafe`) is
-/// needed. This matches pi's single-event-loop model.
-///
-/// # Keys
-/// - **Enter** — submit the editor's text as a new prompt (when idle).
-/// - **Ctrl+C** — abort the in-flight run (if any), then exit.
-/// - **Ctrl+D** — abort the in-flight run (if any), then exit.
-/// - Typing `/quit` and pressing Enter — abort the in-flight run (if any), then exit.
 pub async fn run_interactive_mode(
     harness: &AgentHarness<Arc<MemorySessionStorage>>,
 ) -> Result<(), String> {
@@ -428,10 +564,15 @@ pub async fn run_interactive_mode(
     use std::future::Future;
     use std::pin::Pin;
 
-    let model_id = harness.get_model().await.id.clone();
-    let state = Arc::new(std::sync::Mutex::new(TranscriptState::new(model_id)));
+    let model = harness.get_model().await;
+    let state = Arc::new(std::sync::Mutex::new(TranscriptState::new(&model.id)));
+    {
+        let mut s = state.lock().unwrap();
+        s.provider = model.provider.clone();
+        s.cwd = footer_cwd();
+        s.add_banner();
+    }
 
-    // Channel: harness subscriber → main loop.
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
 
     {
@@ -453,8 +594,6 @@ pub async fn run_interactive_mode(
     let terminal = CrosstermTerminal::new();
     let mut tui: Tui<CrosstermTerminal> = Tui::new(terminal);
 
-    // Build component tree. The editor is shared (Arc<Mutex>) so it can be BOTH
-    // rendered by EditorView (in the tree) and mutated by the event loop.
     let transcript_view = TranscriptView::new(Arc::clone(&state));
     let footer_view = FooterView::new(Arc::clone(&state));
     let editor = {
@@ -463,8 +602,6 @@ pub async fn run_interactive_mode(
         Arc::new(std::sync::Mutex::new(e))
     };
 
-    // pi has no top banner; the bordered input + dim footer carry the chrome.
-    state.lock().unwrap().cwd = footer_cwd();
     tui.root.add(transcript_view);
     tui.root.add(EditorView::new(Arc::clone(&editor)));
     tui.root.add(footer_view);
@@ -472,19 +609,14 @@ pub async fn run_interactive_mode(
     tui.terminal_mut().enter();
     tui.render();
 
-    // The in-flight prompt future, driven on THIS task (borrows `&harness`).
     type PromptFut<'a> =
         Pin<Box<dyn Future<Output = Result<AssistantMessage, AgentHarnessError>> + 'a>>;
     let mut pending: Option<PromptFut<'_>> = None;
 
-    // Async crossterm event source.
     let mut events = EventStream::new();
 
     loop {
-        // `select!` over: (a) harness events, (b) the in-flight prompt completing,
-        // (c) terminal key/resize events. All futures are driven on this one task.
         tokio::select! {
-            // (a) Harness event → reduce + render.
             maybe_ev = event_rx.recv() => {
                 if let Some(ev) = maybe_ev {
                     state.lock().unwrap().apply_event(&ev);
@@ -493,22 +625,19 @@ pub async fn run_interactive_mode(
                 }
             }
 
-            // (b) The in-flight prompt completed → clear it, mark not-running.
             res = async { pending.as_mut().unwrap().await }, if pending.is_some() => {
                 pending = None;
-                let _ = res; // errors are surfaced via the transcript / events
+                let _ = res;
                 state.lock().unwrap().running = false;
                 tui.root.invalidate();
                 tui.render();
             }
 
-            // (c) Terminal event.
             maybe_term = events.next() => {
                 let term_ev = match maybe_term {
                     Some(Ok(ev)) => ev,
                     Some(Err(e)) => return Err(format!("crossterm event error: {}", e)),
                     None => {
-                        // Event stream ended (stdin closed) → abort + exit.
                         if pending.is_some() {
                             abort_and_drain(harness, &mut pending).await;
                         }
@@ -519,13 +648,9 @@ pub async fn run_interactive_mode(
 
                 match term_ev {
                     Event::Key(key) => {
-                        // Windows emits BOTH a Press and a Release event for every
-                        // keystroke; without this guard each character is handled
-                        // (and inserted) twice. Only act on Press/Repeat.
                         if key.kind == KeyEventKind::Release {
                             continue;
                         }
-                        // Ctrl+C / Ctrl+D → abort any in-flight run, then exit.
                         if key.modifiers.contains(CM::CONTROL)
                             && matches!(key.code, CK::Char('c') | CK::Char('d'))
                         {
@@ -536,7 +661,6 @@ pub async fn run_interactive_mode(
                             return Ok(());
                         }
 
-                        // Enter → submit (when idle and not holding Shift).
                         if key.code == CK::Enter && !key.modifiers.contains(CM::SHIFT) {
                             let text = editor.lock().unwrap().text();
                             let trimmed = text.trim().to_string();
@@ -553,9 +677,6 @@ pub async fn run_interactive_mode(
                                 tui.root.invalidate();
                                 tui.render();
 
-                                // Drive the prompt on THIS task: borrow `&harness`,
-                                // pin the future into `pending`, and let the `select!`
-                                // poll it to completion alongside everything else.
                                 pending = Some(Box::pin(async move {
                                     harness.prompt(&trimmed, &[]).await
                                 }));
@@ -563,7 +684,6 @@ pub async fn run_interactive_mode(
                             }
                         }
 
-                        // Forward key to editor.
                         if let Some(key_ev) = crossterm_to_key(key) {
                             use pi_tui::HandleKey;
                             editor.lock().unwrap().handle_key(&key_ev);
@@ -581,12 +701,6 @@ pub async fn run_interactive_mode(
     }
 }
 
-/// Abort the in-flight run cleanly. `harness.abort()` cancels the run's token and
-/// then `wait_for_idle`s on the run to settle — but the run only settles when its
-/// future (`pending`) is polled to completion. Since both live on this one task,
-/// we drive them CONCURRENTLY with `tokio::join!` to avoid a deadlock: `abort`
-/// signals cancellation, `pending` observes it and finishes (emitting the
-/// settle/done signal), then `abort`'s `wait_for_idle` returns.
 async fn abort_and_drain<'a, F>(
     harness: &AgentHarness<Arc<MemorySessionStorage>>,
     pending: &mut Option<std::pin::Pin<Box<F>>>,
@@ -613,7 +727,6 @@ mod tests {
         TranscriptState::new("test-model")
     }
 
-    // Helpers to build minimal AgentMessages for events.
     fn dummy_assistant_message() -> pi_agent::AgentMessage {
         use pi_ai::{AssistantMessage, Content, Usage};
         pi_agent::AgentMessage::Assistant(AssistantMessage {
@@ -665,9 +778,25 @@ mod tests {
     }
 
     #[test]
-    fn tool_start_and_end_appear_in_order() {
+    fn tool_start_creates_running_entry() {
         let mut s = make_state();
+        s.apply_event(&AgentEvent::ToolExecutionStart {
+            tool_call_id: "c1".into(),
+            tool_name: "read".into(),
+            args: Value::Null,
+        });
+        assert_eq!(
+            s.entries[0],
+            TranscriptEntry::ToolCallRunning {
+                name: "read".into(),
+                display_arg: "".into(),
+            }
+        );
+    }
 
+    #[test]
+    fn tool_end_replaces_running_with_done() {
+        let mut s = make_state();
         s.apply_event(&AgentEvent::ToolExecutionStart {
             tool_call_id: "c1".into(),
             tool_name: "read".into(),
@@ -679,38 +808,103 @@ mod tests {
             result: pi_agent::AgentToolResult::error(""),
             is_error: false,
         });
-
-        assert_eq!(
+        // Running entry was replaced in-place — still one entry, now Done.
+        assert_eq!(s.entries.len(), 1);
+        assert!(matches!(
             s.entries[0],
-            TranscriptEntry::ToolStart {
-                name: "read".into()
-            }
-        );
-        assert_eq!(
-            s.entries[1],
-            TranscriptEntry::ToolEnd {
-                name: "read".into(),
-                is_error: false
-            }
-        );
+            TranscriptEntry::ToolCallDone { ref name, is_error: false, .. } if name == "read"
+        ));
     }
 
     #[test]
     fn tool_error_flag_preserved() {
         let mut s = make_state();
+        s.apply_event(&AgentEvent::ToolExecutionStart {
+            tool_call_id: "c1".into(),
+            tool_name: "bash".into(),
+            args: Value::Null,
+        });
         s.apply_event(&AgentEvent::ToolExecutionEnd {
             tool_call_id: "c1".into(),
             tool_name: "bash".into(),
             result: pi_agent::AgentToolResult::error("fail"),
             is_error: true,
         });
-        assert_eq!(
+        assert!(matches!(
             s.entries[0],
-            TranscriptEntry::ToolEnd {
-                name: "bash".into(),
-                is_error: true
+            TranscriptEntry::ToolCallDone { is_error: true, .. }
+        ));
+    }
+
+    #[test]
+    fn tool_output_stored_in_done_entry() {
+        let mut s = make_state();
+        s.apply_event(&AgentEvent::ToolExecutionStart {
+            tool_call_id: "c1".into(),
+            tool_name: "read".into(),
+            args: Value::Null,
+        });
+        s.apply_event(&AgentEvent::ToolExecutionEnd {
+            tool_call_id: "c1".into(),
+            tool_name: "read".into(),
+            result: pi_agent::AgentToolResult::error("file contents here"),
+            is_error: false,
+        });
+        match &s.entries[0] {
+            TranscriptEntry::ToolCallDone { output, .. } => {
+                assert!(output.contains("file contents here"))
             }
-        );
+            _ => panic!("expected ToolCallDone"),
+        }
+    }
+
+    #[test]
+    fn tool_display_arg_extracted_from_args() {
+        let mut s = make_state();
+        s.apply_event(&AgentEvent::ToolExecutionStart {
+            tool_call_id: "c1".into(),
+            tool_name: "read".into(),
+            args: serde_json::json!({"path": "/foo/bar.rs"}),
+        });
+        match &s.entries[0] {
+            TranscriptEntry::ToolCallRunning { display_arg, .. } => {
+                assert_eq!(display_arg, "/foo/bar.rs")
+            }
+            _ => panic!("expected ToolCallRunning"),
+        }
+    }
+
+    #[test]
+    fn tool_output_truncated_at_max_lines() {
+        let long_output: String = (0..30).map(|i| format!("line {i}\n")).collect();
+        let result = pi_agent::AgentToolResult {
+            content: vec![pi_ai::Content::text(long_output)],
+            details: Value::Null,
+            terminate: false,
+        };
+        let mut s = make_state();
+        s.apply_event(&AgentEvent::ToolExecutionStart {
+            tool_call_id: "c1".into(),
+            tool_name: "bash".into(),
+            args: Value::Null,
+        });
+        s.apply_event(&AgentEvent::ToolExecutionEnd {
+            tool_call_id: "c1".into(),
+            tool_name: "bash".into(),
+            result,
+            is_error: false,
+        });
+        match &s.entries[0] {
+            TranscriptEntry::ToolCallDone {
+                output,
+                extra_lines,
+                ..
+            } => {
+                assert_eq!(output.lines().count(), MAX_TOOL_OUTPUT_LINES);
+                assert_eq!(*extra_lines, 30 - MAX_TOOL_OUTPUT_LINES);
+            }
+            _ => panic!("expected ToolCallDone"),
+        }
     }
 
     #[test]
@@ -764,8 +958,6 @@ mod tests {
 
     #[test]
     fn message_end_finalizes_assistant_text_even_without_deltas() {
-        // The no-response repro: a turn with NO streamed TextDelta must still
-        // render the reply from the final MessageEnd message.
         use pi_ai::{AssistantMessage, Content, StopReason, Usage};
         let mut s = make_state();
         s.push_user("hi");
@@ -789,7 +981,7 @@ mod tests {
 
     #[test]
     fn message_end_reconciles_streamed_text_without_duplicating() {
-        use pi_ai::{AssistantMessage, AssistantMessageEvent, Content, StopReason, Usage};
+        use pi_ai::{AssistantMessage, Content, StopReason, Usage};
         let mut s = make_state();
         s.push_user("hi");
         s.apply_event(&AgentEvent::MessageUpdate {
@@ -813,23 +1005,18 @@ mod tests {
             .iter()
             .filter(|e| matches!(e, TranscriptEntry::AssistantText(_)))
             .collect();
-        assert_eq!(
-            assistant.len(),
-            1,
-            "should reconcile into ONE assistant entry, got: {:?}",
-            s.entries
-        );
+        assert_eq!(assistant.len(), 1);
         assert!(matches!(assistant[0], TranscriptEntry::AssistantText(t) if t == "Hello!"));
     }
 
     #[test]
-    fn working_indicator_shown_while_running() {
+    fn thinking_indicator_shown_while_running() {
         let mut s = make_state();
-        s.push_user("hi"); // running = true, no assistant reply yet
+        s.push_user("hi");
         let joined = s.render_transcript(80).join("\n");
         assert!(
-            joined.contains("working"),
-            "expected a working indicator while running: {:?}",
+            joined.contains("Thinking..."),
+            "expected Thinking... indicator while running: {:?}",
             joined
         );
     }
@@ -837,7 +1024,7 @@ mod tests {
     // ── Rendering via TestTerminal ───────────────────────────────────────────
 
     #[test]
-    fn render_user_message_contains_label_and_text() {
+    fn render_user_message_contains_background_box() {
         let mut s = make_state();
         s.push_user("what is 2+2?");
         let lines = s.render_transcript(80);
@@ -855,7 +1042,7 @@ mod tests {
     }
 
     #[test]
-    fn render_tool_start_contains_name() {
+    fn render_tool_running_contains_name() {
         let mut s = make_state();
         s.apply_event(&AgentEvent::ToolExecutionStart {
             tool_call_id: "c1".into(),
@@ -864,35 +1051,89 @@ mod tests {
         });
         let lines = s.render_transcript(80);
         let joined = lines.join("\n");
-        assert!(
-            joined.contains("grep"),
-            "Missing tool name in: {:?}",
-            joined
-        );
+        assert!(joined.contains("grep"), "Missing tool name in: {:?}", joined);
     }
 
     #[test]
-    fn render_tool_error_shown_distinctly() {
+    fn render_tool_done_shows_output() {
         let mut s = make_state();
+        s.apply_event(&AgentEvent::ToolExecutionStart {
+            tool_call_id: "c1".into(),
+            tool_name: "read".into(),
+            args: serde_json::json!({"path": "src/main.rs"}),
+        });
+        s.apply_event(&AgentEvent::ToolExecutionEnd {
+            tool_call_id: "c1".into(),
+            tool_name: "read".into(),
+            result: pi_agent::AgentToolResult::error("fn main() {}"),
+            is_error: false,
+        });
+        let joined = s.render_transcript(80).join("\n");
+        assert!(joined.contains("read src/main.rs"), "Missing tool command");
+        assert!(joined.contains("fn main()"), "Missing tool output");
+    }
+
+    #[test]
+    fn render_tool_error_shown_in_red() {
+        let mut s = make_state();
+        s.apply_event(&AgentEvent::ToolExecutionStart {
+            tool_call_id: "c1".into(),
+            tool_name: "bash".into(),
+            args: Value::Null,
+        });
         s.apply_event(&AgentEvent::ToolExecutionEnd {
             tool_call_id: "c1".into(),
             tool_name: "bash".into(),
             result: pi_agent::AgentToolResult::error("oops"),
             is_error: true,
         });
-        let lines = s.render_transcript(80);
-        let joined = lines.join("\n");
+        let joined = s.render_transcript(80).join("\n");
+        // Red color applied to the command line
         assert!(
-            joined.contains("failed"),
-            "Expected 'failed' marker in: {:?}",
+            joined.contains("38;2;204;102;102"),
+            "Expected red color for error tool: {:?}",
             joined
         );
     }
 
     #[test]
+    fn render_truncation_hint_shown_when_output_exceeds_max() {
+        let long: String = (0..30).map(|i| format!("line {i}\n")).collect();
+        let mut s = make_state();
+        s.apply_event(&AgentEvent::ToolExecutionStart {
+            tool_call_id: "c1".into(),
+            tool_name: "bash".into(),
+            args: Value::Null,
+        });
+        s.apply_event(&AgentEvent::ToolExecutionEnd {
+            tool_call_id: "c1".into(),
+            tool_name: "bash".into(),
+            result: pi_agent::AgentToolResult {
+                content: vec![pi_ai::Content::text(long)],
+                details: Value::Null,
+                terminate: false,
+            },
+            is_error: false,
+        });
+        let joined = s.render_transcript(80).join("\n");
+        assert!(
+            joined.contains("more lines"),
+            "Expected truncation hint: {:?}",
+            joined
+        );
+    }
+
+    #[test]
+    fn render_banner_shows_version_and_keybindings() {
+        let mut s = make_state();
+        s.add_banner();
+        let joined = s.render_transcript(80).join("\n");
+        assert!(joined.contains("pi v"), "Expected version in banner");
+        assert!(joined.contains("ctrl+c"), "Expected keybinding in banner");
+    }
+
+    #[test]
     fn render_full_conversation_via_test_terminal() {
-        // Feed a complete synthetic conversation through the reducer and render
-        // via a TestTerminal. Verifies: no panic, non-empty output, key strings present.
         let mut s = make_state();
         s.push_user("hello");
 
@@ -918,7 +1159,6 @@ mod tests {
 
         s.apply_event(&AgentEvent::AgentEnd { messages: vec![] });
 
-        // Render via TestTerminal.
         let mut term = TestTerminal::new(80, 24);
         let lines = s.render_transcript(80);
         for (i, line) in lines.iter().enumerate() {
@@ -929,10 +1169,10 @@ mod tests {
         }
 
         let written = term.written();
-        assert!(!written.is_empty(), "Expected non-empty render output");
-        assert!(written.contains("hello"), "Expected user text");
-        assert!(written.contains("Hi there!"), "Expected assistant text");
-        assert!(written.contains("read"), "Expected tool name");
+        assert!(!written.is_empty());
+        assert!(written.contains("hello"));
+        assert!(written.contains("Hi there!"));
+        assert!(written.contains("read"));
     }
 
     #[test]
@@ -944,18 +1184,31 @@ mod tests {
     }
 
     #[test]
-    fn footer_shows_running_when_in_flight() {
+    fn footer_shows_working_when_in_flight() {
         let state = Arc::new(std::sync::Mutex::new(make_state()));
         state.lock().unwrap().running = true;
         let footer = FooterView::new(Arc::clone(&state)).render(80).join("\n");
         assert!(
             footer.contains("working"),
-            "Expected 'working' status in footer: {:?}",
+            "Expected 'working' status: {:?}",
             footer
         );
     }
 
-    // ── Editor view (the black-screen regression) ────────────────────────────
+    #[test]
+    fn footer_shows_provider_and_thinking_level() {
+        let state = Arc::new(std::sync::Mutex::new(make_state()));
+        {
+            let mut s = state.lock().unwrap();
+            s.provider = "anthropic".into();
+            s.thinking_level = "medium".into();
+            s.cwd = "~/proj".into();
+        }
+        let footer = FooterView::new(Arc::clone(&state)).render(80).join("\n");
+        assert!(footer.contains("(anthropic)"), "Missing provider: {:?}", footer);
+        assert!(footer.contains("medium"), "Missing thinking level: {:?}", footer);
+        assert!(footer.contains("~/proj"), "Missing cwd: {:?}", footer);
+    }
 
     #[test]
     fn editor_view_renders_prompt_and_typed_text() {
@@ -969,22 +1222,12 @@ mod tests {
         let view = EditorView::new(Arc::clone(&ed));
         let lines = view.render(80);
         let joined = lines.join("\n");
-        assert!(
-            joined.contains("❯"),
-            "expected the input prompt caret in: {:?}",
-            joined
-        );
-        assert!(
-            joined.contains("hello world"),
-            "expected the typed text to be rendered in: {:?}",
-            joined
-        );
+        assert!(joined.contains("❯"), "expected the input prompt caret");
+        assert!(joined.contains("hello world"), "expected typed text");
     }
 
     #[test]
     fn editor_view_shows_input_line_even_when_empty() {
-        // The black-screen bug: an empty focused editor must still render a
-        // visible input line so the user sees where to type.
         use pi_tui::components::editor::Editor;
         let ed = Arc::new(std::sync::Mutex::new({
             let mut e = Editor::new();
@@ -995,36 +1238,7 @@ mod tests {
         let lines = view.render(80);
         assert!(
             lines.iter().any(|l| l.contains("❯")),
-            "expected a visible input prompt for an empty editor: {:?}",
-            lines
-        );
-    }
-
-    #[test]
-    fn footer_is_dim_two_line_with_cwd_and_model() {
-        let state = Arc::new(std::sync::Mutex::new(make_state()));
-        {
-            let mut s = state.lock().unwrap();
-            s.cwd = "~/proj".into();
-        }
-        let view = FooterView::new(Arc::clone(&state));
-        let lines = view.render(80);
-        assert!(lines.len() >= 2, "footer should have ≥2 lines: {:?}", lines);
-        assert!(
-            lines[0].contains("~/proj"),
-            "line 1 should show cwd: {:?}",
-            lines
-        );
-        assert!(
-            lines[1].contains("test-model"),
-            "line 2 should show model: {:?}",
-            lines
-        );
-        // dim color applied.
-        assert!(
-            lines[0].contains("38;2;102;102;102"),
-            "footer should be dim: {:?}",
-            lines
+            "expected a visible input prompt for an empty editor"
         );
     }
 
@@ -1083,18 +1297,15 @@ mod tests {
         state.lock().unwrap().push_user("what is 6x7?");
         harness.prompt("what is 6x7?", &[]).await.unwrap();
 
-        // After the turn:
-        // - running should be false (AgentEnd received)
-        // - transcript should contain "42" from assistant
         let locked = state.lock().unwrap();
-        assert!(!locked.running, "running should be false after agent_end");
+        assert!(!locked.running);
         let has_assistant_text = locked
             .entries
             .iter()
             .any(|e| matches!(e, TranscriptEntry::AssistantText(t) if t.contains("42")));
         assert!(
             has_assistant_text,
-            "Expected assistant text with '42' in entries: {:?}",
+            "Expected assistant text with '42': {:?}",
             locked.entries
         );
     }
