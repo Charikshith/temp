@@ -1,0 +1,3 @@
+[workspace]
+resolver = "2"
+members = ["crates/pi-ai", "crates/pi-agent", "crates/pi-ai-providers", "crates/pi-tui", "crates/pi-coding-agent"]

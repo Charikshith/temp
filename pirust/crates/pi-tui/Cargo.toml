@@ -1,0 +1,9 @@
+[package]
+name = "pi-tui"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+crossterm = "0.28"
+unicode-width = "0.2"
+pulldown-cmark = "0.12"

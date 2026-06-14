@@ -1,0 +1,31 @@
+[package]
+name = "pi-coding-agent"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "pi"
+path = "src/main.rs"
+
+[lib]
+name = "pi_coding_agent_internal"
+path = "src/lib.rs"
+
+[dependencies]
+pi-ai = { path = "../pi-ai" }
+pi-agent = { path = "../pi-agent" }
+pi-ai-providers = { path = "../pi-ai-providers" }
+pi-tui = { path = "../pi-tui" }
+crossterm = { version = "0.28", features = ["event-stream"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
+serde_json = "1"
+async-trait = "0.1"
+tokio-util = { version = "0.7", features = ["rt"] }
+regex = "1"
+ignore = "0.4"
+globset = "0.4"
+futures = "0.3"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
